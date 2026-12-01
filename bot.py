@@ -1,23 +1,32 @@
+import asyncio
 import json
 import os
+from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 from google import genai
 from google.genai import types
 
 # ================= CẤU HÌNH =================
-TELEGRAM_TOKEN = "điền token"
-GEMINI_API_KEY = "điền token"
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+PORT = int(os.environ.get("PORT", "10000"))
 
 CREATOR_URL = "https://t.me/nhmchnhiu"
 OWNER_URL = "https://t.me/anhbachacu9"
 
 DATA_FILE = "bot_data.json"
-MAX_STORED_MESSAGES = 2000   # Lưu tối đa 2000 tin nhắn mỗi người trong JSON
-MAX_CONTEXT_MESSAGES = 40    # Gửi tối đa 40 tin nhắn gần nhất cho AI để phản hồi nhanh
+MAX_STORED_MESSAGES = 2000
+MAX_CONTEXT_MESSAGES = 40
 MODEL_NAME = "gemini-3.8-flash"
 TG_MAX_LEN = 4000
 # ============================================
+
+if not TELEGRAM_TOKEN:
+    raise ValueError("Thiếu biến môi trường TELEGRAM_TOKEN.")
+
+if not GEMINI_API_KEY:
+    raise ValueError("Thiếu biến môi trường GEMINI_API_KEY.")
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -74,7 +83,7 @@ def build_system_instruction(record: dict) -> str:
         f"Bạn là trợ lý AI trên Telegram.\n"
         f"Tên người dùng: {record.get('name', 'Người dùng')}\n"
         f"Thông tin ghi nhớ về người dùng:\n{memory_lines}\n"
-        f"Hãy trả lời tự nhiên, rõ ràng, đúng trọng tâm và áp dụng thông tin ghi nhớ khi phù hợp."
+        f"Hãy trả lời tự nhiên, rõ ràng, đúng trọng tâm và tận dụng thông tin ghi nhớ khi phù hợp."
     )
 
 
@@ -149,7 +158,7 @@ async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
     memories = record.get("memories", [])
 
     if not memories:
-        msg = "Hiện chưa có ghi nhớ nào. Dùng /remember <nội dung> để thêm."
+        msg = f"Hiện chưa có ghi nhớ nào ({len(record['history'])}/{MAX_STORED_MESSAGES} tin nhắn đã lưu). Dùng /remember <nội dung> để thêm."
     else:
         lines = "\n".join(f"{i + 1}. {m}" for i, m in enumerate(memories))
         msg = f"🧠 Danh sách đang ghi nhớ ({len(record['history'])}/{MAX_STORED_MESSAGES} tin nhắn đã lưu):\n{lines}"
@@ -229,15 +238,44 @@ async def reply_with_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Có lỗi xảy ra: {e}", reply_markup=reply_markup)
 
 
+async def start_health_server():
+    async def health(request):
+        return web.Response(text="Bot is alive")
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    web_app.router.add_get("/health", health)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+
+async def run_all():
+    await start_health_server()
+
+    tg_app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", cmd_start))
+    tg_app.add_handler(CommandHandler("remember", cmd_remember))
+    tg_app.add_handler(CommandHandler("memory", cmd_memory))
+    tg_app.add_handler(CommandHandler("forget", cmd_forget))
+    tg_app.add_handler(CommandHandler("clear", cmd_clear))
+    tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_with_ai))
+
+    await tg_app.initialize()
+    await tg_app.start()
+    await tg_app.updater.start_polling(drop_pending_updates=True)
+
+    print("Bot AI đang chạy trên Render Web Service...")
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await tg_app.updater.stop()
+        await tg_app.stop()
+        await tg_app.shutdown()
+
+
 if __name__ == "__main__":
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("remember", cmd_remember))
-    app.add_handler(CommandHandler("memory", cmd_memory))
-    app.add_handler(CommandHandler("forget", cmd_forget))
-    app.add_handler(CommandHandler("clear", cmd_clear))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_with_ai))
-
-    print("Bot AI đang chạy...")
-    app.run_polling()
+    asyncio.run(run_all())
